@@ -29,6 +29,7 @@ SUITES = tuple(
 )
 MODEL = "gpt-6-astra"
 PLANNER_TIMEOUTS = {"baseline": 5000, "v1": 6000}
+MAX_PLANNER_ATTEMPTS = {"baseline": 2, "v1": 1}
 TASKS = tuple((suite, task) for suite in SUITES for task in range(10))
 
 
@@ -183,11 +184,9 @@ def episode_command(case, cuda_device, output_dir, variant):
     ]
 
 
-def run_case(case, gpu, cuda_device, batch_dir, stop, variant):
-    slug = episode_slug(case)
-    command = episode_command(case, cuda_device, batch_dir / slug, variant)
-    print(f"GPU {gpu}: starting {slug}", flush=True)
-    with (batch_dir / f"{slug}.console.log").open("x") as console:
+def run_attempt(case, cuda_device, output_dir, console_path, stop, variant):
+    command = episode_command(case, cuda_device, output_dir, variant)
+    with console_path.open("x") as console:
         with subprocess.Popen(
             command, cwd=ROOT, stdout=console, stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -203,11 +202,50 @@ def run_case(case, gpu, cuda_device, batch_dir, stop, variant):
                     with suppress(ProcessLookupError):
                         os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
-    result = {**case, "gpu": gpu, "exit_code": process.returncode}
+
+    # RPent can exit with code 0 even when the Codex planner hit its deadline.
+    message = f"Codex SDK timed out after {PLANNER_TIMEOUTS[variant]}s"
+    for report in [output_dir / "run.log", *output_dir.glob("codex_*.txt")]:
+        if report.is_file():
+            with report.open(encoding="utf-8", errors="replace") as log:
+                for line in log:
+                    line = line.rstrip()
+                    if line.endswith(f" E [agent] error: {message}") or line == f"[codex-planner] {message}":
+                        return process.returncode, True
+    return process.returncode, False
+
+
+def run_case(case, gpu, cuda_device, batch_dir, stop, variant):
+    slug = episode_slug(case)
+    max_attempts = MAX_PLANNER_ATTEMPTS[variant]
+    attempts = []
+    for number in range(1, max_attempts + 1):
+        attempt_root = batch_dir if number == 1 else batch_dir / "retries"
+        attempt_root.mkdir(exist_ok=True)
+        output_dir = attempt_root / slug
+        console_path = attempt_root / f"{slug}.console.log"
+        print(f"GPU {gpu}: starting {slug} (attempt {number}/{max_attempts})", flush=True)
+        exit_code, timed_out = run_attempt(case, cuda_device, output_dir, console_path, stop, variant)
+        attempts.append({
+            "attempt": number,
+            "output_dir": str(output_dir.relative_to(batch_dir)),
+            "console_log": str(console_path.relative_to(batch_dir)),
+            "exit_code": exit_code,
+            "planner_timed_out": timed_out,
+        })
+        if not timed_out or stop.is_set() or number == max_attempts:
+            break
+        print(f"GPU {gpu}: {slug} hit the Planner timeout; retrying from the initial state.", flush=True)
+
+    result = {
+        **case, "gpu": gpu, "exit_code": exit_code, "planner_timed_out": timed_out,
+        "final_output_dir": attempts[-1]["output_dir"], "attempts": attempts,
+    }
     with (batch_dir / f"{slug}.exit.json").open("x") as status:
         json.dump(result, status, indent=2)
-    print(f"GPU {gpu}: finished {slug} (exit {process.returncode})", flush=True)
-    return process.returncode
+    outcome = "Planner timeout" if timed_out else f"exit {exit_code}"
+    print(f"GPU {gpu}: finished {slug} ({outcome}, {len(attempts)} attempt(s))", flush=True)
+    return exit_code
 
 
 def worker(gpu, cuda_device, slots, pending, batch_dir, stop, variant):
@@ -313,6 +351,7 @@ def main():
     manifest = {
         "variant": variant, "model": MODEL,
         "reasoning_effort": "low", "planner_timeout_s": PLANNER_TIMEOUTS[variant],
+        "planner_max_attempts": MAX_PLANNER_ATTEMPTS[variant],
         "gpus": gpus, "episodes_per_gpu": slots, "eligible_task_count": len(valid),
         "excluded_tasks": [{"suite": suite, "task": task} for suite, task in TASKS if (suite, task) not in valid],
         **provenance, "episodes": cases,
