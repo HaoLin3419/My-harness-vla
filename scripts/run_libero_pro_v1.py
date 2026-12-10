@@ -1,4 +1,4 @@
-"""Schedule LIBERO-PRO evaluations and matched baseline replays on six GPUs."""
+"""Schedule LIBERO-PRO evaluations and matched baseline replays."""
 from __future__ import annotations
 
 import argparse
@@ -148,6 +148,18 @@ def nvidia_query(*args):
     ).strip()
 
 
+def get_cuda_ordinals():
+    devices = []
+    for line in nvidia_query("--query-gpu=index,pci.bus_id").splitlines():
+        index, bus = line.split(",")
+        pci_order = int(bus.strip().replace(":", "").replace(".", ""), 16)
+        devices.append((pci_order, int(index)))
+    if not devices:
+        raise ValueError("nvidia-smi returned no physical GPUs.")
+    # The Bash entry point sets CUDA_DEVICE_ORDER=PCI_BUS_ID.
+    return {index: ordinal for ordinal, (_, index) in enumerate(sorted(devices))}
+
+
 def gpu_idle(gpu):
     try:
         snapshot = nvidia_query(f"--id={gpu}", "--query-gpu=memory.used,utilization.gpu")
@@ -159,21 +171,21 @@ def gpu_idle(gpu):
     return not processes and memory <= 512 and utilization == 0
 
 
-def episode_command(case, gpu, output_dir, variant):
+def episode_command(case, cuda_device, output_dir, variant):
     suite, task, seed = (case[key] for key in ("suite", "task", "seed"))
     return [
         str(ROOT / ".venv/bin/rpent"), "--env", "libero", "--libero-type", "pro",
         "--libero-variant", variant, "--planner", "codex", "--model", MODEL,
         "--suite", suite, "--task", str(task), "--seed", str(seed),
         "--max-turns", "100", "--max-episode-steps", "10000",
-        "--planner-timeout-s", str(PLANNER_TIMEOUTS[variant]), "--cuda-device", str(gpu),
+        "--planner-timeout-s", str(PLANNER_TIMEOUTS[variant]), "--cuda-device", str(cuda_device),
         "--output-dir", str(output_dir),
     ]
 
 
-def run_case(case, gpu, batch_dir, stop, variant):
+def run_case(case, gpu, cuda_device, batch_dir, stop, variant):
     slug = episode_slug(case)
-    command = episode_command(case, gpu, batch_dir / slug, variant)
+    command = episode_command(case, cuda_device, batch_dir / slug, variant)
     print(f"GPU {gpu}: starting {slug}", flush=True)
     with (batch_dir / f"{slug}.console.log").open("x") as console:
         with subprocess.Popen(
@@ -198,10 +210,10 @@ def run_case(case, gpu, batch_dir, stop, variant):
     return process.returncode
 
 
-def worker(gpu, pending, batch_dir, stop, variant):
+def worker(gpu, cuda_device, slots, pending, batch_dir, stop, variant):
     failures = 0
-    # Share the existing per-device locks between both batch entry points.
-    with (V1_LOG_ROOT / f".gpu{gpu}.lock").open("a") as lock:
+    lock_path = V1_LOG_ROOT / f".gpu{gpu}.lock"
+    with lock_path.open("a") as lock, ThreadPoolExecutor(max_workers=slots) as episodes:
         while not stop.is_set() and not pending.empty():
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -210,12 +222,25 @@ def worker(gpu, pending, batch_dir, stop, variant):
                 continue
             try:
                 if gpu_idle(gpu):
+                    # Hold the physical GPU lock while the whole group runs.
+                    # A second idle check would see the first episode as busy.
+                    group = []
                     try:
-                        case = pending.get_nowait()
-                    except Empty:
-                        break
-                    if run_case(case, gpu, batch_dir, stop, variant):
-                        failures += 1
+                        for _ in range(slots):
+                            if stop.is_set():
+                                break
+                            try:
+                                case = pending.get_nowait()
+                            except Empty:
+                                break
+                            group.append(episodes.submit(
+                                run_case, case, gpu, cuda_device, batch_dir, stop, variant,
+                            ))
+                        failures += sum(future.result() != 0 for future in as_completed(group))
+                    except BaseException:
+                        stop.set()
+                        episodes.shutdown(wait=True)
+                        raise
                     continue
                 print(f"GPU {gpu}: waiting until idle", flush=True)
             finally:
@@ -233,19 +258,13 @@ def preflight():
     if not planner._base_url or not planner._api_key:
         raise SystemExit("Configure a Responses relay in CODEX_HOME or provide the environment pair.")
 
-    devices = [
-        (int(index), bus.strip().lower())
-        for index, bus in (row.split(",") for row in nvidia_query("--query-gpu=index,pci.bus_id").splitlines())
-    ]
-    cuda_order = [index for index, bus in sorted(devices, key=lambda device: device[1])]
-    if cuda_order[:len(GPUS)] != list(GPUS):
-        raise SystemExit("GPU indices 0–5 do not match the physical CUDA PCI order on this host.")
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", action="store_true", help="launch the episodes in the plan")
     parser.add_argument("--sample-seed", type=int, help="seed for reproducible case sampling")
+    parser.add_argument("--episodes-per-gpu", type=int, choices=(1, 2),
+                        help="parallel episodes on the baseline's last GPU (default: 2)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--replace-empty-init", type=Path, metavar="MANIFEST",
                       help="replace the original batch's empty-initial-state startup failures")
@@ -258,10 +277,17 @@ def main():
     variant = "baseline" if baseline else "v1"
     if baseline and args.sample_seed is not None:
         parser.error("The baseline replay uses a fixed case list and takes no sampling seed.")
+    if not baseline and args.episodes_per_gpu is not None:
+        parser.error("--episodes-per-gpu applies to the matched baseline replay.")
 
     valid = valid_task_seeds()
     provenance = {}
     try:
+        cuda_ordinals = get_cuda_ordinals() if baseline or args.run else {gpu: gpu for gpu in GPUS}
+        gpus = (max(cuda_ordinals),) if baseline else GPUS
+        slots = (args.episodes_per_gpu or 2) if baseline else 1
+        if not baseline and any(cuda_ordinals.get(gpu) != gpu for gpu in gpus):
+            raise ValueError("GPU indices 0–5 do not match the physical CUDA PCI order on this host.")
         if args.baseline_from_v1:
             source, supplement = (path.resolve() for path in args.baseline_from_v1)
             cases = matched_baseline_plan(source, supplement, valid)
@@ -281,13 +307,13 @@ def main():
                     {"episode": number, **case}
                     for number, case in enumerate(sample_cases(valid, list(valid), 60, sample_seed), 1)
                 ]
-    except (OSError, KeyError, ValueError) as exc:
+    except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))
 
     manifest = {
         "variant": variant, "model": MODEL,
         "reasoning_effort": "low", "planner_timeout_s": PLANNER_TIMEOUTS[variant],
-        "gpus": GPUS, "eligible_task_count": len(valid),
+        "gpus": gpus, "episodes_per_gpu": slots, "eligible_task_count": len(valid),
         "excluded_tasks": [{"suite": suite, "task": task} for suite, task in TASKS if (suite, task) not in valid],
         **provenance, "episodes": cases,
     }
@@ -311,8 +337,11 @@ def main():
     stop = Event()
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, lambda *_: stop.set())
-    with ThreadPoolExecutor(max_workers=len(GPUS)) as pool:
-        futures = [pool.submit(worker, gpu, pending, batch_dir, stop, variant) for gpu in GPUS]
+    with ThreadPoolExecutor(max_workers=len(gpus)) as pool:
+        futures = [
+            pool.submit(worker, gpu, cuda_ordinals[gpu], slots, pending, batch_dir, stop, variant)
+            for gpu in gpus
+        ]
         try:
             failures = sum(future.result() for future in as_completed(futures))
         finally:
